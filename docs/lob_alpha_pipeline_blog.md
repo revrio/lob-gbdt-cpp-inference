@@ -1,499 +1,270 @@
-# Predicting Short-Term Bitcoin Price Movements: From Order Book Microstructure to Low-Latency C++ Inference
+# Predicting Short-Term Mid-Price Movements: From Order Book Microstructure to Low-Latency C++ Inference
 
-In algorithmic trading and market making, an alpha signal is only as good as the speed and determinism with which it can be evaluated. Every fraction of a second, market participants submit, cancel, and execute orders across multiple price levels, creating an evolving landscape of supply and demand. 
+Every time a trader places, cancels, or fills an order, the shape of the limit order book shifts slightly. In this project, we wanted to see whether those short-lived shifts in supply and demand carry enough signal to predict the next move in Bitcoin's mid-price over a horizon of roughly five seconds.
 
-While Python is the standard environment for exploratory quantitative research, feature engineering, and model training, its dynamic typing, interpreter overhead, and garbage collection make it unsuitable for high-frequency execution paths. An alpha pipeline must be designed from the ground up for low-latency production inference: streaming and cleaning raw market data, designing orthogonal features, training an optimized model, and translating the entire execution path into deterministic, zero-allocation modern C++.
+To test that idea end to end, we recorded live `BTCUSDT` order book snapshots from Binance, engineered eleven microstructure features from each incoming snapshot and its recent history, and trained a three-class LightGBM model in Python to classify upcoming price moves as `Down`, `Flat`, or `Up`. Once the model and feature definitions were frozen into a strict specification, we built a C++ inference engine that reproduces those exact calculations and tree evaluations one update at a time as snapshots stream in.
 
-In this article, we examine the end-to-end development of a high-frequency trading pipeline predicting Bitcoin price movements over a 5-second horizon ($t + 5\text{s}$) using 100ms Limit Order Book (LOB) snapshots from Binance:
-1. **The Quantitative Track (Python):** Streaming and cleaning Binance WebSocket data, engineering 11 microstructure features, addressing severe multicollinearity in depth features, handling class imbalance through Macro-F1 optimization, tuning conviction thresholds ($\tau$), and validating via cost-adjusted economic backtesting.
-2. **The Systems & Inference Track (C++20):** Codifying a frozen mathematical contract, implementing zero-allocation ring buffers (`RingBuffer<T, N>`, `RollingSum<N>`, `RollingVariance<N>`) for $O(1)$ streaming feature updates that reproduce pandas' rounding behaviour, loading and strictly validating a 549-tree LightGBM model from its text export, evaluating the ensemble with a straightforward tree evaluator, enforcing numerical parity ($< 10^{-6}$ on features and probabilities, exact class matches) through automated GoogleTest suites, and measuring a full replay of 3.86 million snapshots.
+Because the Python pipeline defines the rules that C++ has to match bit for bit, we start with the data, the prediction target, and the feature set. From there, we trace a single real snapshot step by step through the feature buffers and decision trees, and finish with what we measured when replaying the full multi-million-row dataset in C++.
 
-```
-                      END-TO-END SYSTEM ARCHITECTURE
-                      
- ┌────────────────────────────────────────────────────────────────────────┐
- │                      OFFLINE RESEARCH TRACK (PYTHON)                   │
- │                                                                        │
- │  Binance WebSocket ──► Data Hygiene ──► 11 Microstructure Features     │
- │   (@depth10@100ms)      (1s split)      (Zoned Imbalance, OFI, Vol)    │
- │                                                       │                │
- │  Validation & Embargo ◄── Conviction Tuning ◄── LightGBM Training      │
- │  (Macro-F1 Metric)        (Threshold τ=0.31)    (Multinomial 3-Class)  │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                     FROZEN MATHEMATICAL CONTRACT
-                     - contract/feature_spec.md
-                     - contract/model.txt
-                     - 5,000 Golden Test Vectors
-                                     │
-                                     ▼
- ┌────────────────────────────────────────────────────────────────────────┐
- │                   ONLINE INFERENCE ENGINE (MODERN C++20)               │
- │                                                                        │
- │  Incoming Book Update ──► Zero-Heap State Engine ──► Stateless + O(1)  │
- │   (BookSnapshot)           (RingBuffer<T, N>)         Rolling Sums     │
- │                                                             │          │
- │  Class Decision (τ)  ◄── Softmax Probabilities ◄── LightGBM Ensemble   │
- │  (Down / Flat / Up)      (P(Down), P(Flat), P(Up))  (549 Trees)        │
- └────────────────────────────────────────────────────────────────────────┘
-```
+## What the model predicts
 
----
+A limit order book is the live ledger of resting orders waiting to trade at different prices. A bid is an order to buy, and an ask is an order to sell. The book lists bids from highest price down and asks from lowest price up, showing the total quantity waiting at each level. Rather than tracking every individual order event on the exchange, our pipeline works on order book snapshots: point-in-time pictures of the top ten bid levels and top ten ask levels (40 price and size values in total), paired with a receive timestamp and the exchange's update sequence ID.
 
-## 1. Problem Formulation: Limit Order Book Mechanics
+$$
+\begin{gathered}
+P_1^B(t) > P_2^B(t) > \cdots > P_{10}^B(t) \\
+P_1^A(t) < P_2^A(t) < \cdots < P_{10}^A(t) \\
+q_i^B(t), \quad q_i^A(t), \qquad i = 1, \ldots, 10
+\end{gathered}
+$$
 
-A Limit Order Book is a continuous double auction aggregating resting buy orders (bids) and sell orders (asks). At any given timestamp $t$, the book contains bids sorted in descending order of price ($P_1^B > P_2^B > \dots > P_{10}^B$) and asks sorted in ascending order ($P_1^A < P_2^A < \dots < P_{10}^A$), along with their corresponding quantities ($q_i^B, q_i^A$).
+Our target is based on the mid-price, which sits halfway between the best bid and the best ask. In the equation below, $B$ denotes the bid side, $A$ denotes the ask side, and the subscript $1$ picks the best price on each side.
 
-```
-                LIMIT ORDER BOOK (TOP 10 LEVELS)
-                     
-   Ask Level 10  │  $81,350.10   │   Size: 1.45 BTC
-         ...     │      ...      │        ...
-   Ask Level 2   │  $81,350.02   │   Size: 0.12 BTC
-   Ask Level 1   │  $81,350.01   │   Size: 0.85 BTC  <── Best Ask
-  ───────────────┼───────────────┼─────────────────
-                 │  Spread $0.01 │  Mid: $81,350.005
-  ───────────────┼───────────────┼─────────────────
-   Bid Level 1   │  $81,350.00   │   Size: 4.20 BTC  <── Best Bid
-   Bid Level 2   │  $81,349.99   │   Size: 0.15 BTC
-         ...     │      ...      │        ...
-   Bid Level 10  │  $81,349.91   │   Size: 1.10 BTC
-```
+$$P_{\mathrm{mid}}(t) = \frac{P_1^B(t) + P_1^A(t)}{2}$$
 
-The standard reference price is the mid-price:
+The model predicts how the mid-price will move over the next 50 updates. Because Binance pushes snapshots nominally every 100 ms, 50 updates correspond to roughly five seconds, though the exact wall-clock interval varies slightly depending on when messages arrive.
 
-$$P_{\text{mid}}(t) = \frac{P_1^B(t) + P_1^A(t)}{2}$$
+$$\Delta P_{50}(t) = P_{\mathrm{mid}}(t + 50) - P_{\mathrm{mid}}(t)$$
 
-Our task is to predict the directional change in mid-price 5 seconds into the future (corresponding to $k = 50$ ticks at 100ms intervals):
+$$
+y(t) = \begin{cases}
+0\ (\mathrm{Down}), & \Delta P_{50}(t) < -\theta \\
+1\ (\mathrm{Flat}), & -\theta \le \Delta P_{50}(t) \le \theta \\
+2\ (\mathrm{Up}), & \Delta P_{50}(t) > \theta
+\end{cases}
+$$
 
-$$\Delta P_{5\text{s}}(t) = P_{\text{mid}}(t + 50) - P_{\text{mid}}(t)$$
+We set the threshold to $\theta = \$0.50$ so small, noisy fluctuations count as `Flat`; a move of exactly 50 cents in either direction still falls in that class. Moves strictly larger than $\$0.50$ downward or upward are labeled `Down` or `Up`.
 
-We map $\Delta P_{5\text{s}}(t)$ into a 3-class classification target using a threshold $\theta = \$0.50$:
-* **Down (0):** $\Delta P_{5\text{s}} < -\$0.50$
-* **Flat (1):** $-\$0.50 \le \Delta P_{5\text{s}} \le +\$0.50$
-* **Up (2):** $\Delta P_{5\text{s}} > +\$0.50$
+## Recording and preparing the book
 
----
+The dataset contains 3,855,454 `BTCUSDT` snapshots recorded live from the Binance Spot WebSocket partial-depth stream (`@depth10@100ms`). On each 100 ms tick, Binance sends the latest ten bid levels and ten ask levels along with a monotonic `lastUpdateId`; our recorder attaches the local arrival timestamp in milliseconds and writes the stream out in batches. Across the recording, the bid-ask spread was locked at one cent in 99.95% of snapshots, with a median of $\$0.01$. Because the spread itself rarely widens, short-term buying and selling pressure shows up first in the queue sizes at those price levels, making order-book depth a far better place to look for signals.
 
-## 2. High-Frequency Data & Cleaning Pipeline
+Before computing features, we verified that the recording had no missing or nonpositive prices or sizes, no crossed books, and no price levels out of order. We also froze the exact list of input files so Python training and C++ replay always start from the same data.
 
-### Why BTCUSDT on Binance?
-We stream Level-2 order book updates for **`BTCUSDT`** from the **Binance Spot WebSocket** (`@depth10@100ms`). BTCUSDT is an ideal instrument for empirical market microstructure:
-1. **Continuous Trading:** Crypto markets operate 24/7 without session opens, market-on-close auctions, or circuit breakers.
-2. **Deep Order Queue:** Resting liquidity is continuously refreshed, providing reliable queue dynamics across multiple depth levels.
-3. **Large-Tick Regime:** On Binance, Bitcoin's tick size is $\$0.01$. Given that Bitcoin trades above $\$80,000$, a 1-cent spread represents approximately $0.000012\%$ of price. The bid-ask spread is virtually always locked at exactly $\$0.01$ (the empirical median spread in our dataset is $\$0.0100$). In market microstructure theory, this is classified as a **large-tick asset**—price movements rarely happen from random spread oscillation; they require the physical depletion and replenishment of resting volume at the touch.
+Live WebSocket messages do not always arrive like clockwork. Network jitter, quiet intervals, or reconnects between recording sessions all create delays. A brief pause is harmless, but computing rolling features across a long break would blend stale history with a changed market. We kept consecutive snapshots in the same segment whenever the gap between them was at most 1 second (1,000 ms), and started a fresh segment for anything longer.
 
-### Data Audit & Hygiene
-We collected **136,636 raw snapshots** (approximately 4 hours of 100ms updates) during high-volume trading hours. Prior to computing features, the raw feed was audited for microstructure anomalies:
-* **Crossed Book Check:** Verifying $P_1^A(t) > P_1^B(t)$ for all $t$ (0 violations found).
-* **Price Monotonicity Check:** Verifying $P_1^B > P_2^B > \dots > P_{10}^B$ and $P_1^A < P_2^A < \dots < P_{10}^A$ (0 violations found).
-* **Positive Quantity Check:** Verifying $q_i^B > 0$ and $q_i^A > 0$ across all 10 levels (0 violations found).
+$$\Delta T_t = \mathrm{timestamp}_{\mathrm{ms}}(t) - \mathrm{timestamp}_{\mathrm{ms}}(t - 1) \le 1000\,\mathrm{ms}$$
 
-### The 1s Segmentation Rule
-WebSocket connections can experience transport latency spikes or disconnections. In high-frequency time series, computing rolling statistics (such as a 30-second Order Flow Imbalance) across a multi-second disconnect introduces corrupt signals. 
+That rule partitioned the recording into 3,201 segments. At the start of each segment, the first 300 updates (roughly 30 seconds) fill the rolling feature windows before any prediction is made. When building the training dataset, we also left out the final 50 updates of each segment because their future mid-price lies outside the segment. After those trims, we were left with 3,363,397 labeled rows to split chronologically by date.
 
-To eliminate this issue, we partition the dataset into contiguous segments whenever the time delta between consecutive messages exceeds 1s:
+### What the current snapshot tells the model
 
-$$\text{timestamp\_ms}[t] - \text{timestamp\_ms}[t-1] \le 1000\text{ ms}$$
+Each incoming snapshot yields eleven features in total: six calculated strictly from the current snapshot, and five that track recent updates over rolling windows. All ratio features include a small $\varepsilon = 10^{-9}$ guard in the denominator so an empty level never causes division by zero. The first two single-snapshot features look at the touch: `spread` measures the dollar gap between the best ask and best bid (which stays at $\$0.01$ almost all the time, so widening signals a brief liquidity vacuum), while `micro_minus_mid` subtracts the mid-price from the micro-price. Because the micro-price weights each best price by the queue size on the opposite side, a heavy bid queue pulls it toward the ask, capturing upward pressure before the mid-price even ticks up.
 
-Whenever a gap $> 1000\text{ms}$ occurs, a new segment begins. Within each segment:
-1. The first **300 ticks** ($\sim 30$ seconds) are used exclusively to warm up rolling state buffers and are excluded from model training.
-2. The final **50 ticks** are dropped because their 5-second future labels cannot be evaluated within the same segment.
-
-This filtering yields **3,363,397 contiguous, fully warmed feature rows** from 3,855,454 raw snapshots across 3,201 segments.
-
----
-
-## 3. Detailed Feature Engineering & C++ State Management
-
-We engineer **11 microstructure features** partitioned into stateless cross-sectional features and stateful time-series features. All bounded ratio features incorporate a numerical guard $\epsilon = 10^{-9}$ in the denominator to avoid division-by-zero during runtime execution.
-
-### Stateless Features (Indices 0 to 5)
-
-These features depend solely on the current snapshot $t$ and require no historical memory:
-
-#### Feature 0: `spread` (Bid-Ask Spread)
-$$\text{spread}(t) = P_1^A(t) - P_1^B(t)$$
-* **Microstructure Interpretation:** Represents the immediate cost of round-trip liquidity consumption. In large-tick regimes like BTCUSDT, the spread is locked at $\$0.01$ during calm regimes. When the spread widens to $\$0.02$ or $\$0.03$, it signals that an aggressive market order has swept through the top level, creating a temporary liquidity void.
-
-#### Feature 1: `micro_minus_mid` (Micro-Price Divergence)
-The volume-weighted **Micro-Price** adjusts the mid-price based on the relative size available at the best bid and best ask:
-
-$$P_{\text{micro}}(t) = \frac{P_1^B(t) q_1^A(t) + P_1^A(t) q_1^B(t)}{q_1^B(t) + q_1^A(t) + \epsilon}$$
-
-Subtracting the unweighted mid-price $P_{\text{mid}}(t)$ centers the metric:
+$$P_{\text{micro}}(t) = \frac{P_1^B(t)\, q_1^A(t) + P_1^A(t)\, q_1^B(t)}{q_1^B(t) + q_1^A(t) + \varepsilon}$$
 
 $$\text{micro\_minus\_mid}(t) = P_{\text{micro}}(t) - P_{\text{mid}}(t)$$
 
-* **Microstructure Interpretation:** Notice the cross-weighting: the bid price $P_1^B$ is weighted by the ask size $q_1^A$, while the ask price $P_1^A$ is weighted by the bid size $q_1^B$. If buyers are stacking large size ($q_1^B \gg q_1^A$), the term $P_1^A q_1^B$ dominates, pulling $P_{\text{micro}}$ toward the ask price. This reflects the reality that when the bid queue is thick, incoming market buy orders are more likely to exhaust the thin ask queue, forcing the next price trade upward.
+The remaining four single-snapshot features capture depth and ladder shape across the top ten levels. Three zoned queue imbalances (`imb_l1`, `imb_l2_3`, and `imb_l4_10`) compute normalized bid-minus-ask volume ratios bounded between $-1$ and $+1$ at Level 1 (the touch), Levels 2–3 (the queue immediately behind it), and Levels 4–10 (deeper resting support and resistance). The fourth feature, `span_asym`, compares how much price distance the ten levels cover on the ask side versus the bid side. A wider dollar span on one side means fewer orders are packed per dollar, making it easier for price to move through that side of the book.
 
-#### Features 2, 3, 4: Zoned Depth Imbalances (`imb_l1`, `imb_l2_3`, `imb_l4_10`)
-Order book depth reflects passive supply and demand. Rather than aggregating depth across all levels, we partition the top 10 levels into three mutually exclusive depth zones:
+Beyond the current snapshot, five rolling features summarize what just happened leading up to it. Three of them (`ofi_10`, `ofi_50`, and `ofi_300`) sum one-update Order Flow Imbalance (OFI) over the last 10, 50, and 300 updates (roughly 1, 5, and 30 seconds). Each single-tick OFI event compares how much buying versus selling pressure arrived at the top of the book between consecutive snapshots, crediting new size when a best price improves, net queue changes when price holds steady, and lost size when a level retreats. The final two features look at recent price action over 50 updates: `ret_50` measures the net mid-price change (short-term momentum), while `vol_50` measures the rolling population standard deviation of one-update mid-price changes (how choppy or quiet the market has been). We wrote down the exact formulas and feature order in [feature_spec.md](../contract/feature_spec.md).
 
-$$\text{imb\_l1}(t) = \frac{q_1^B(t) - q_1^A(t)}{q_1^B(t) + q_1^A(t) + \epsilon}$$
+## Why we split depth into zones
 
-$$\text{imb\_l2\_3}(t) = \frac{\sum_{i=2}^3 q_i^B(t) - \sum_{i=2}^3 q_i^A(t)}{\sum_{i=2}^3 q_i^B(t) + \sum_{i=2}^3 q_i^A(t) + \epsilon}$$
+On average across the recording, Level 1 alone held 82.52% of top-ten bid quantity and 78.81% of top-ten ask quantity. We calculated those shares for each snapshot and averaged them over the full dataset. With that much volume concentrated right at the best prices, cumulative depth features would mostly end up recounting the same Level 1 queues.
 
-$$\text{imb\_l4\_10}(t) = \frac{\sum_{i=4}^{10} q_i^B(t) - \sum_{i=4}^{10} q_i^A(t)}{\sum_{i=4}^{10} q_i^B(t) + \sum_{i=4}^{10} q_i^A(t) + \epsilon}$$
+![Average share of top-ten quantity by level and side](plots/liquidity_concentration.png)
 
-* **Microstructure Interpretation:**
-  * **`imb_l1` (Touch Imbalance):** Captures immediate execution pressure. Orders at Level 1 are the first to be filled by incoming market flow.
-  * **`imb_l2_3` (Replenishment Zone):** Represents short-term quoting adjustments by market makers directly behind the best price. If Level 1 is depleted, this zone becomes the new touch.
-  * **`imb_l4_10` (Structural Liquidity Cushion):** Represents deep-book support and resistance. While less likely to be executed immediately, large imbalances in levels 4–10 reveal institutional execution algorithms or structural barriers.
+*Figure 1. Average share of top-ten quantity by level and side.*
 
-#### Feature 5: `span_asym` (Price Span Asymmetry)
-$$\text{span\_asym}(t) = \frac{(P_{10}^A(t) - P_1^A(t)) - (P_1^B(t) - P_{10}^B(t))}{(P_{10}^A(t) - P_1^A(t)) + (P_1^B(t) - P_{10}^B(t)) + \epsilon}$$
-* **Microstructure Interpretation:** Measures the asymmetry in price ladder slope across the top 10 levels. If $(P_{10}^A - P_1^A) > (P_1^B - P_{10}^B)$, the ask ladder is stretched across a wider dollar span than the bid ladder. This indicates that the ask side is sparse (fewer orders per dollar of price increase), whereas the bid side is densely packed. Price can move more rapidly through a sparse order ladder than a dense one.
+To avoid that overlap, we grouped the book into Level 1, Levels 2–3, and Levels 4–10 so each imbalance feature could describe a distinct layer of the book. Level 1 had a correlation of 0.998 with cumulative Levels 1–3, which dropped to 0.625 when we compared it with Levels 2–3 on their own.
 
-In C++, these 6 stateless features are computed directly into a fixed `std::array<double, 11>` with zero allocations:
+![Correlations across 3,363,397 modeling rows](plots/imbalance_correlation_comparison.png)
+
+*Figure 2. Correlations across 3,363,397 modeling rows.*
+
+## Training and choosing the decision rule
+
+We kept the train, validation, and test split in strict chronological order: training ran through 3 November (2,101,898 rows), validation covered 4 November (450,212 rows), and testing began on 5 November (811,231 rows), all aligned to IST in 2026. To prevent look-ahead leakage across split boundaries, we dropped targets that reached into the next split and skipped the first 100 raw updates of both the validation and test periods.
+
+We trained a three-class LightGBM model with a maximum tree depth of 5 and a learning rate of 0.05. Validation log loss reached its minimum at round 183; because each boosting round adds one tree per class, the saved model contains 549 trees.
+
+Because roughly half the dataset falls in the `Flat` class, a baseline that always predicts `Flat` scores 50.92% test accuracy while missing every upward or downward move. Macro-F1 gives all three classes equal weight, making it a much better metric for evaluating directional skill.
+
+$$\mathrm{Macro\text{-}F1} = \frac{\mathrm{F1}_{\mathrm{Down}} + \mathrm{F1}_{\mathrm{Flat}} + \mathrm{F1}_{\mathrm{Up}}}{3}$$
+
+The standard rule picks whichever class has the highest probability. Under our conviction threshold rule, `Up` or `Down` only triggers when its probability clears $\tau$ and exceeds the opposite direction's probability; every other case comes out as `Flat`.
+
+$$
+\hat{y}(t) = \begin{cases}
+2\ (\mathrm{Up}), & p_U(t) > \tau \ \mathrm{and} \ p_U(t) > p_D(t) \\
+0\ (\mathrm{Down}), & p_D(t) > \tau \ \mathrm{and} \ p_D(t) > p_U(t) \\
+1\ (\mathrm{Flat}), & \mathrm{otherwise}
+\end{cases}
+$$
+
+We swept thresholds from 0.20 to 0.45 on the validation data. At $\tau = 0.31$, Macro-F1 peaked at 0.5389, so we locked that threshold in for the test set.
+
+![Validation threshold sweep](plots/conviction_tuning_curve.png)
+
+*Figure 3. The threshold sweep uses validation data.*
+
+## What the test period showed
+
+| Model | Test accuracy | Test Macro-F1 |
+| :--- | ---: | ---: |
+| Always Flat | 50.92% | 0.2249 |
+| Level-1 imbalance rule | 52.83% | 0.4970 |
+| Logistic regression, default | 61.10% | 0.5066 |
+| Logistic regression, tuned ($\tau = 0.33$) | 61.50% | 0.5709 |
+| LightGBM, default | 63.28% | 0.5539 |
+| LightGBM, tuned ($\tau = 0.31$) | 62.02% | 0.5848 |
+
+With the threshold, LightGBM's test Macro-F1 went from 0.5539 to 0.5848. It caught 51.68% of `Up` moves, up from 37.67%, while accuracy fell from 63.28% to 62.02%. Tuned logistic regression reached 0.5709 Macro-F1. The imbalance rule used a cutoff of 0.75 picked on validation data.
+
+Micro-price minus mid-price, recent volatility, and Level-1 imbalance accounted for roughly 72% of the total split gain combined, making them the signals the fitted trees relied on most.
+
+![Share of total split gain by feature in the saved model](plots/feature_importance_gain.png)
+
+*Figure 4. Share of total split gain by feature in the saved model.*
+
+Tuned LightGBM called a direction 417,600 times on the test set. We treated each call as a signed 1 BTC position, scored it against the next price move, and took off half the current spread. The cumulative total was roughly 6% higher than tuned logistic regression. The windows overlap and the calculation leaves out fees, fills, and position limits, so the total is useful for comparing the signals on equal terms.
+
+## C++ inference starts with the model contract
+
+Each split in the saved LightGBM model references a feature purely by its numeric index. If feature 1 and feature 9 are swapped, or if C++ computes a feature slightly differently from Python, the model will still load without errors and silently produce wrong predictions. To prevent that drift, we exported the trained model, the exact feature formulas, the runtime settings, and a reference set of snapshots along with their Python outputs. Together, those files form a shared contract that lets us run the same model in C++ and verify exact numerical agreement.
+
+| File | What it gives the C++ side |
+| :--- | :--- |
+| `model.txt` | The 549 learned trees and their feature names |
+| `feature_spec.md` | Feature order, formulas, and history rules |
+| `metadata.json` | Class order, gap cutoff, warm-up, and $\tau = 0.31$ |
+| Example input and output CSVs | Snapshots and expected Python features, raw scores, probabilities, and classes |
+
+Before a row reaches the feature engine, the [CSV reader](../cpp/src/csv_reader.cpp) validates the header and column count, strictly increasing row and update IDs, nondecreasing timestamps, positive finite prices and sizes, and a properly ordered book where the best bid sits below the best ask.
+
+Each validated snapshot goes into the feature engine first. Once the warm-up window is filled and all eleven features are ready, the saved trees evaluate them to produce a prediction. The model itself loads once up front, before the replay loop begins:
 
 ```cpp
-inline void compute_stateless(const BookSnapshot& s, FeatureVector& f) {
-  const double mid = (s.bid_px[0] + s.ask_px[0]) / 2.0;
-  const double b1 = s.bid_sz[0], a1 = s.ask_sz[0];
-
-  f[kSpread] = s.ask_px[0] - s.bid_px[0];
-  f[kMicroMinusMid] = (s.bid_px[0] * a1 + s.ask_px[0] * b1) / (b1 + a1 + kEps) - mid;
-  f[kImbL1] = (b1 - a1) / (b1 + a1 + kEps);
-
-  double b23 = s.bid_sz[1] + s.bid_sz[2], a23 = s.ask_sz[1] + s.ask_sz[2];
-  f[kImbL2_3] = (b23 - a23) / (b23 + a23 + kEps);
-
-  double b410 = 0.0, a410 = 0.0;
-  for (std::size_t i = 3; i < kLevels; ++i) { b410 += s.bid_sz[i]; a410 += s.ask_sz[i]; }
-  f[kImbL4_10] = (b410 - a410) / (b410 + a410 + kEps);
-
-  const double ask_span = s.ask_px[kLevels - 1] - s.ask_px[0];
-  const double bid_span = s.bid_px[0] - s.bid_px[kLevels - 1];
-  f[kSpanAsym] = (ask_span - bid_span) / (ask_span + bid_span + kEps);
-}
-```
-
----
-
-### Stateful Features (Indices 6 to 10)
-
-These features maintain historical lookback windows. In high-frequency C++, maintaining history by copying dynamic arrays or resizing `std::vector` inside the per-tick hot path causes memory allocations and cache misses. Instead, stateful features are maintained using fixed-size circular ring buffers on the stack.
-
-#### Features 6, 7, 8: Order Flow Imbalance (`ofi_10`, `ofi_50`, `ofi_300`)
-Static depth imbalance only captures resting volume at a single point in time; it does not reveal whether that volume was created by aggressive trading, passive limit order placement, or cancellations. 
-
-We implement the **Cont-Kukanov-Stoikov (2014)** Order Flow Imbalance (OFI) framework. Between consecutive ticks $t-1$ and $t$, the net change in bid and ask queues is determined by both price movements and size changes:
-
-$$\Delta W_t^B = \begin{cases} q_1^B(t), & \text{if } P_1^B(t) > P_1^B(t-1) \\ q_1^B(t) - q_1^B(t-1), & \text{if } P_1^B(t) = P_1^B(t-1) \\ -q_1^B(t-1), & \text{if } P_1^B(t) < P_1^B(t-1) \end{cases}$$
-
-$$\Delta W_t^A = \begin{cases} q_1^A(t), & \text{if } P_1^A(t) < P_1^A(t-1) \\ q_1^A(t) - q_1^A(t-1), & \text{if } P_1^A(t) = P_1^A(t-1) \\ -q_1^A(t-1), & \text{if } P_1^A(t) > P_1^A(t-1) \end{cases}$$
-
-The 1-tick OFI event is:
-
-$$e_t = \Delta W_t^B - \Delta W_t^A \quad (\text{with } e_0 = 0.0)$$
-
-We accumulate $e_t$ over three rolling lookback windows:
-* **`ofi_10`:** Rolling sum over 10 ticks ($\sim 1\text{ second}$), capturing ultra-short-term order flow bursts.
-* **`ofi_50`:** Rolling sum over 50 ticks ($\sim 5\text{ seconds}$), matching our prediction horizon.
-* **`ofi_300`:** Rolling sum over 300 ticks ($\sim 30\text{ seconds}$), capturing sustained institutional inventory accumulation.
-
-#### Feature 9: `ret_50` (5-Second Past Return)
-$$\text{ret\_50}(t) = P_{\text{mid}}(t) - P_{\text{mid}}(t-50)$$
-* **Microstructure Interpretation:** Measures the price displacement over the prior 5 seconds. This provides the model with a baseline for short-term momentum or mean-reversion.
-
-#### Feature 10: `vol_50` (5-Second Realized Volatility)
-Let $\Delta\text{mid}_k = P_{\text{mid}}(t-k) - P_{\text{mid}}(t-k-1)$ represent the 1-tick mid-price change. The 50-tick realized volatility is calculated as the population standard deviation ($\text{ddof} = 0$):
-
-$$\sigma_{50}(t) = \sqrt{\frac{1}{50}\sum_{k=0}^{49}(\Delta\text{mid}_{t-k} - \mu)^2} \quad \text{where } \mu = \frac{1}{50}\sum_{k=0}^{49}\Delta\text{mid}_{t-k}$$
-
-* **Microstructure Interpretation:** Realized volatility serves as an essential market regime indicator. Under low volatility, resting limit orders provide stable support and resistance. Under high volatility, resting orders are rapidly canceled or swept, and momentum signals dominate. Decision trees use `vol_50` to partition the feature space between high-volatility and low-volatility regimes.
-
-### Complete Feature Vector Specification
-
-| Index | Feature | Exact Formula | Window | C++ State Structure |
-| :---: | :--- | :--- | :---: | :--- |
-| **`0`** | `spread` | $P_1^A(t) - P_1^B(t)$ | 1 tick | Stateless |
-| **`1`** | `micro_minus_mid` | $\frac{P_1^B q_1^A + P_1^A q_1^B}{q_1^B + q_1^A + \epsilon} - P_{\text{mid}}$ | 1 tick | Stateless |
-| **`2`** | `imb_l1` | $\frac{q_1^B - q_1^A}{q_1^B + q_1^A + \epsilon}$ | 1 tick | Stateless |
-| **`3`** | `imb_l2_3` | $\frac{\sum_{i=2}^3 q_i^B - \sum_{i=2}^3 q_i^A}{\sum_{i=2}^3 q_i^B + \sum_{i=2}^3 q_i^A + \epsilon}$ | 1 tick | Stateless |
-| **`4`** | `imb_l4_10` | $\frac{\sum_{i=4}^{10} q_i^B - \sum_{i=4}^{10} q_i^A}{\sum_{i=4}^{10} q_i^B + \sum_{i=4}^{10} q_i^A + \epsilon}$ | 1 tick | Stateless |
-| **`5`** | `span_asym` | $\frac{(P_{10}^A - P_1^A) - (P_1^B - P_{10}^B)}{(P_{10}^A - P_1^A) + (P_1^B - P_{10}^B) + \epsilon}$ | 1 tick | Stateless |
-| **`6`** | `ofi_10` | $\sum_{k=0}^9 e_{t-k}$ | 10 ticks ($\sim 1\text{s}$) | `RollingSum<10>` ($O(1)$ sum) |
-| **`7`** | `ofi_50` | $\sum_{k=0}^{49} e_{t-k}$ | 50 ticks ($\sim 5\text{s}$) | `RollingSum<50>` ($O(1)$ sum) |
-| **`8`** | `ofi_300` | $\sum_{k=0}^{299} e_{t-k}$ | 300 ticks ($\sim 30\text{s}$) | `RollingSum<300>` ($O(1)$ sum) |
-| **`9`** | `ret_50` | $P_{\text{mid}}(t) - P_{\text{mid}}(t-50)$ | 51 ticks ($\sim 5\text{s}$) | `RingBuffer<double, 51>` |
-| **`10`** | `vol_50` | $\text{std}_{\text{pop}}(\Delta P_{\text{mid}}(t-49 \dots t), \text{ddof}=0)$ | 50 ticks ($\sim 5\text{s}$) | `RollingSum<50>` ($\sum x, \sum x^2$) |
-
----
-
-## 4. Depth Imbalance: The Multicollinearity Problem
-
-A common approach in academic literature is to compute cumulative depth imbalances across successive levels:
-
-$$\text{Imb}_k = \frac{\sum_{i=1}^k q_i^B - \sum_{i=1}^k q_i^A}{\sum_{i=1}^k q_i^B + \sum_{i=1}^k q_i^A} \quad \text{for } k \in \{1, 3, 5, 10\}$$
-
-While mathematically straightforward, this formulation introduces severe multicollinearity due to the empirical distribution of order book liquidity.
-
-### Resting Liquidity Concentration
-Analyzing the distribution of order book size across the top 10 levels of Binance BTCUSDT reveals extreme concentration:
-
-![Resting Liquidity Concentration](docs/plots/liquidity_concentration.png)
-
-Over **$85\%$ to $95\%$ of all resting order book volume is concentrated exclusively at Level 1 (the touch)**. Levels 2 through 10 contain comparatively minor volume increments.
-
-Because Level 1 completely dominates the sum $\sum_{i=1}^k q_i$, cumulative depth calculations are overwhelmingly driven by $q_1$:
-
-![Correlation Heatmap: Cumulative vs Zoned](docs/plots/imbalance_correlation_comparison.png)
-
-As demonstrated in the top-left quadrant of the correlation matrix:
-* $\text{Corr}(\text{Cumul\_L1}, \text{Cumul\_L1..3}) = \mathbf{0.98}$
-* $\text{Corr}(\text{Cumul\_L1}, \text{Cumul\_L1..5}) = \mathbf{0.93}$
-
-Feeding cumulative imbalance features into tree-based models forces the trees to split repeatedly on collinear inputs. This redundancy wastes tree depth, increases model size, and causes unnecessary branch mispredictions during inference.
-
-### Zoned Imbalance Solution
-By enforcing mutually exclusive depth zones (`imb_l1`, `imb_l2_3`, `imb_l4_10`), the inter-feature correlation drops significantly:
-* $\text{Corr}(\text{imb\_l1}, \text{imb\_l2\_3}) = \mathbf{0.37}$
-* $\text{Corr}(\text{imb\_l1}, \text{imb\_l4\_10}) = \mathbf{0.25}$
-* $\text{Corr}(\text{imb\_l2\_3}, \text{imb\_l4\_10}) = \mathbf{0.34}$
-
-Each zoned feature provides an orthogonal signal corresponding to a distinct market mechanism: immediate touch execution, near-touch replenishment, and structural depth support.
-
----
-
-## 5. Model Optimization & Economic Validation (The Offline Track)
-
-### Target Distribution & Why Accuracy Isn't Enough
-Using a threshold $\theta = \$0.50$ over the 5-second horizon yields a three-class target across the 3,363,397 clean modelling rows:
-* **Down (0):** $23.95\%$
-* **Flat (1):** $53.15\%$
-* **Up (2):** $22.91\%$
-
-On the test set, Flat is $50.92\%$ of rows, so a trivial "Always Flat" model reaches **$50.92\%$ accuracy** while generating zero trading signals. Accuracy rewards sitting in the majority class, so we evaluate with **Macro-F1**:
-
-$$\text{Macro-F1} = \frac{\text{F1}_{\text{Down}} + \text{F1}_{\text{Flat}} + \text{F1}_{\text{Up}}}{3}$$
-
-Under Macro-F1, "Always Flat" scores only **$0.2249$**.
-
-### Zero-Leakage Chronological Split & Embargo
-1. **Calendar-based chronological split (IST):** Train through 3 Nov (2,101,898 rows), Validation on 4 Nov (450,212 rows), and Test from 5 Nov onward (811,231 rows). Validation selects early stopping (best iteration 183) and the conviction threshold; the test period is never used for tuning.
-2. **Purge and embargo:** Any target whose 50-tick horizon crosses a calendar boundary is purged, and the first 100 raw updates (about 10 seconds) of each subsequent period are embargoed, preventing label overlap leakage.
-
-### Conviction Threshold Tuning ($\tau$)
-[keep your existing decision-rule formula and explanation unchanged]
-
-Tuning $\tau$ across $[0.20, 0.45]$ in steps of 0.01 strictly on the **Validation set** selects $\tau^* = 0.31$, with a validation Macro-F1 of **0.5389**. Because $\tau$ maximizes this score, it is a selection figure, not a performance estimate.
-
-![Conviction Threshold Tuning Curve](docs/plots/conviction_tuning_curve.png)
-
-Applying the locked $\tau = 0.31$ to the unseen **Test set** raises Macro-F1 from $0.5539$ (raw argmax) to **$0.5848$**, at a small cost in accuracy ($63.28\%$ to $62.02\%$). Per-class test results at $\tau = 0.31$:
-
-| Class | Precision | Recall | F1 | Support |
-| :--- | :---: | :---: | :---: | :---: |
-| Down (0) | 0.5057 | 0.5343 | 0.5196 | 201,757 |
-| Flat (1) | 0.7465 | 0.7113 | 0.7284 | 413,100 |
-| Up (2) | 0.4964 | 0.5168 | 0.5064 | 196,374 |
-
-The tuned model recovers about $53\%$ of Down moves and $52\%$ of Up moves, with precision of roughly $50\%$ on both. Flat is the easiest class (F1 $0.7284$), while the directional classes are harder (F1 $\approx 0.51$–$0.52$).
-
-### Feature Importance
-Inspecting total information Gain across all 549 trees reveals the primary predictive drivers:
-
-![Feature Importance Gain](docs/plots/feature_importance_gain.png)
-
-`micro_minus_mid` (Gain: 2,915,966, about $38.5\%$ of the total) dominates, followed by `vol_50` ($1{,}497{,}567$, $19.8\%$) and `imb_l1` ($1{,}058{,}324$, $14.0\%$). Together these three account for roughly $72\%$ of total gain. The three order-flow imbalance windows (`ofi_10`, `ofi_50`, `ofi_300`) add another $19\%$ combined, with the longest window the strongest. Deeper-book imbalance (`imb_l2_3`, `imb_l4_10`), `span_asym` and `spread` contribute little.
-
-Gain measures how much a feature improves the training loss through its splits; it does not establish causation, and it can favour features that offer many useful split points.
-
-### Economic Signal Diagnostic
-**These figures are an overlapping-signal diagnostic, not account PnL.** Each of the 811,231 test ticks produces an independent 1 BTC signal over a 5-second horizon, with half-spread slippage deducted, so consecutive trades overlap and the totals cannot be realized by one account.
-
-| Model / Strategy | Test Accuracy | Test Macro-F1 | Trades | Win Rate | Gross PnL | Net PnL (After Slippage) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Baseline 0 (Always Flat) | 50.92% | 0.2249 | 0 (0.0%) | n/a | $0 | $0 |
-| Baseline 1 (L1 Imbalance Rule, c = 0.75) | 52.83% | 0.4970 | 385,632 (47.5%) | 46.8% | $1,388,482 | $1,386,232 |
-| Baseline 2 (Logistic Regression) | 61.10% | 0.5066 | 213,123 (26.3%) | 56.9% | $929,275 | $927,811 |
-| Logistic (tuned threshold 0.33) | n/a | 0.5709 | 380,704 (46.9%) | 52.1% | $1,430,820 | $1,428,518 |
-| LightGBM (Raw Argmax) | 63.28% | 0.5539 | 262,927 (32.4%) | 58.5% | $1,184,407 | $1,182,693 |
-| **LightGBM (Tuned $\tau = 0.31$)** | 62.02% | **0.5848** | 417,600 (51.5%) | 51.9% | **$1,513,936** | **$1,511,449** |
-
-Tuned LightGBM has the best Macro-F1 and the highest diagnostic PnL, but the margins over a threshold-tuned logistic regression are modest (Macro-F1 0.5848 vs 0.5709, PnL about 6% higher). Most of the gain over the untuned models comes from tuning the decision threshold, and LightGBM adds a smaller edge on top. The test period has already been inspected, so a fresh evaluation on new data is still needed before drawing profitability conclusions.
-
----
-
-## 6. The Interface Contract: Bridging Python and C++
- 
-A production engine must produce the same predictions as the research code that trained the model. To remove implementation drift, everything the C++ side needs is frozen in a **contract bundle** (`contract/`), and the C++ engine is written against that bundle, not against the training code:
- 
-1. **Feature specification** (`feature_spec.md`): the 11 features in a fixed index order (0 to 10), plus the numerical rules for each.
-2. **Deterministic safeguards:** denominators in ratio features include $\epsilon = 10^{-9}$, so empty or degenerate books produce finite values instead of `NaN` or a division by zero.
-3. **The model** (`model.txt`): the exported LightGBM ensemble, 183 boosting rounds × 3 classes = **549 trees**.
-4. **The decision threshold** (`metadata.json`): $\tau = 0.31$, selected on the validation set. It is stored separately because `model.txt` does not contain it.
-5. **Golden vectors:** 5,000 raw book rows (`golden_input_lob.csv`) with the expected features, raw scores, probabilities and class IDs from Python. The first 300 rows are warm-up, so 4,700 rows carry expected outputs. Files are joined by `row_id`.
-6. **Split direction:** LightGBM sends a row to the left child when `feature <= threshold`, and the C++ evaluator mirrors this exactly.
-Retraining experiments can therefore change the Python side freely without changing what the C++ engine is tested against. The bundle can be verified without raw recordings (`python python/export_contract.py verify --bundle contract`), and the contract's `metadata.json` records SHA-256 hashes for each file.
- 
----
-
-## 7. The C++ Inference Engine
- 
-The engine has three parts: a streaming feature engine, a validated model loader, and an ensemble evaluator. It is built as a static library (`lob`) with a command-line replay tool on top.
- 
-### A. Streaming features
- 
-`FeatureEngine` connects the stateless feature functions to fixed-capacity rolling buffers, so it performs no allocation per update. Snapshots are supplied one at a time:
- 
-```cpp
-lob::FeatureEngine engine;      // created once; owns the recent history
+const auto model = lob::LightGBMModel::load("contract/model.txt");
+lob::FeatureEngine engine;
 lob::FeatureVector features{};
+
+// For each validated snapshot in order:
 if (engine.update(snapshot, features)) {
-  // all eleven features are ready here
-}
-```
- 
-It mirrors the segmentation rule from Section 2 exactly:
-- The first 300 snapshots of each segment return `false` and leave the output untouched. Snapshot 301 writes a complete vector and returns `true`.
-- A receive-time gap greater than 1,000 ms restarts warm-up. A gap of exactly 1,000 ms stays in the segment.
-- Equal timestamps are accepted. Negative or decreasing timestamps are rejected without changing engine state.
-The rolling OFI sums and the 50-tick volatility use **compensated arithmetic** that follows the order of operations of the pandas reference (see Section 8 for why this matters).
- 
-### B. Loading the model
- 
-`LightGBMModel::load("contract/model.txt")` reconstructs the 549 trees once at startup. It does not train anything. The loader is strict, and rejects malformed arrays, invalid indices, cyclic, shared or unreachable nodes, non-finite parameters, incomplete iterations, categorical or linear trees, averaged ensembles and missing-value split modes. A model the evaluator can't reproduce faithfully therefore fails at load time, with an exception, and never silently at prediction time.
- 
-### C. Evaluating the ensemble
- 
-```cpp
-const auto model = lob::LightGBMModel::load("contract/model.txt");  // once
-const double tau = 0.31;                                            // from metadata.json
-if (engine.update(snapshot, features)) {
-  const auto result = model.predict(features, tau);
-  // result.raw_scores, result.probabilities: Down, Flat, Up
-  // result.class_id: 0 = Down, 1 = Flat, 2 = Up
-}
-```
- 
-Prediction follows LightGBM's semantics:
-1. Each tree walks from its root and returns one leaf score (left child when `feature <= threshold`).
-2. The tree index modulo 3 picks the class that accumulates the score.
-3. A numerically stable softmax converts the three raw scores into probabilities:
-$$P(c) = \frac{e^{s_c - \max_j s_j}}{\sum_{j=0}^{2} e^{s_j - \max_k s_k}}$$
- 
-4. The conviction rule from Section 5 is applied with $\tau = 0.31$.
-Leaf values already include the learning rate and the initial bias, so neither is applied a second time. Prediction requires finite features and a threshold in $[0, 1]$, and valid predictions read immutable trees and perform no allocation.
- 
-This evaluator is deliberately **straightforward**: no flattened layout, no branchless traversal, no SIMD. The first goal was a correct, validated baseline. Optimization comes only after parity and measurements exist to compare against (Section 9).
- 
----
-
-## 8. Numerical Parity Testing & GoogleTest Verification
-
-To guarantee that the C++ inference engine matches Python down to floating-point precision, we implement an automated GoogleTest suite (`cpp/tests/`).
-
-### Test 1: Stateless Feature Parity
-Verifies that all 6 snapshot features match hand-computed and Python-computed reference values:
-
-```cpp
-TEST(StatelessFeatures, HandComputedBook) {
-  lob::FeatureVector f{};
-  lob::compute_stateless(make_book(), f);
-
-  EXPECT_NEAR(f[lob::kSpread], 1.0, 1e-9);
-  EXPECT_NEAR(f[lob::kMicroMinusMid], 0.25, 1e-6);
-  EXPECT_NEAR(f[lob::kImbL1], 0.5, 1e-6);
-  EXPECT_NEAR(f[lob::kImbL2_3], -1.0 / 3.0, 1e-6);
-  EXPECT_NEAR(f[lob::kImbL4_10], 1.0 / 3.0, 1e-6);
-  EXPECT_NEAR(f[lob::kSpanAsym], 0.0, 1e-6);
+    const auto result = model.predict(features, 0.31);
+    // result contains raw scores, probabilities, and class_id.
 }
 ```
 
-### Test 2: Zero-Division Safety
-Ensures that empty books, zero sizes, or identical prices do not crash the engine or produce `NaN` values:
+We saved the tuned threshold in `metadata.json`. On each ready snapshot, `model.predict` computes three class probabilities and applies that threshold to decide which class the engine returns.
 
-```cpp
-TEST(StatelessFeatures, EmptyBookDoesNotDivideByZero) {
-  lob::BookSnapshot s;   // All zeros
-  lob::FeatureVector f{};
-  lob::compute_stateless(s, f);
-  for (std::size_t i = 0; i <= lob::kSpanAsym; ++i) {
-    EXPECT_EQ(f[i], 0.0);
-  }
-}
+## Keeping just enough recent history
+
+The feature engine consumes one snapshot at a time and stores its rolling history in [circular buffers](../cpp/include/lob/ring_buffer.hpp). Each buffer has a fixed capacity and wraps back to the beginning once full, overwriting the oldest entry in place so normal updates never shift elements or allocate memory.
+
+| Feature group | State needed for the next update |
+| :--- | :--- |
+| Spread, micro-price, depth zones, span | The current snapshot |
+| OFI over 10, 50, and 300 updates | Previous best prices and quantities, plus a ring and running sum for each window |
+| 50-update mid-price change | 51 mid-prices, including both endpoints |
+| 50-update volatility | 50 one-update price changes and a rolling variance |
+
+Each OFI feature maintains a rolling sum of the latest $w$ one-update events $e$, where $w$ is the window size in updates.
+
+$$\mathrm{OFI}_w(t) = \sum_{k=0}^{w-1} e_{t-k}, \qquad w \in \{10, 50, 300\}$$
+
+### The first ready row
+
+Rows in the sample fixture are zero-indexed: rows 0–299 warm up the buffers, and row 300 is the first to emit a prediction. Between row 299 and row 300, the best bid and best ask prices stayed fixed at $\$76,756.00$ and $\$76,756.01$. The best bid size held steady at 4.15774 BTC, while the best ask size ticked up slightly from 0.36962 to 0.36969 BTC.
+
+When both best prices hold steady, the one-update OFI is simply the change in bid size minus the change in ask size, giving $-0.00007$ BTC on this step. The engine adds that event to all three rolling windows while evicting the oldest entry from any window that is already full. At row 300, the 10-update OFI sum stands at roughly 0.13953 BTC, and that updated sum is what enters the trees.
+
+### What a gap does
+
+If more than 1,000 ms passes between consecutive snapshots, the engine clears its buffers and treats the incoming snapshot as the start of a new segment. Up to 1,000 ms, it keeps its history; at 1,001 ms, it resets. On the first row of a new segment, the one-update OFI event is zero because there is no prior quote to compare against. Once a segment finishes warming up, however, the engine predicts right through its final snapshot because inference depends only on past and current data.
+
+## From a feature vector to a prediction
+
+When the [model loader](../cpp/src/model.cpp) starts up, it checks that the feature ordering matches the contract and validates every tree's structure, including split feature indices, child references, and finite thresholds. In the exported format, a child index of zero or more points to another split node, while a negative index selects a leaf. Starting at the root, the evaluator follows the left branch whenever a feature value is less than or equal to the threshold.
+
+Below is the path row 300 takes through the first `Down` tree (the values in the table are rounded for readability, while C++ compares full double-precision floats).
+
+| Node | Feature | Row value | Threshold | Branch |
+| :--- | :--- | ---: | ---: | :--- |
+| 0 | `micro_minus_mid` | 0.004166 | $-0.003934$ | Right |
+| 2 | `ret_50` | 0.000000 | $-0.010000$ | Right |
+| 3 | `micro_minus_mid` | 0.004166 | $-0.000711$ | Right |
+| 5 | `ret_50` | 0.000000 | 11.995000 | Left |
+| 9 | `ofi_10` | 0.139530 | $-0.537420$ | Right |
+
+The path ends at leaf 10 and adds roughly $-1.52346$ to the `Down` score. Across the ensemble, the 549 trees alternate in `Down`, `Flat`, `Up` order, so each tree contributes its leaf value directly to its class's running total (with learning-rate shrinkage already baked into the exported leaves). Once all trees have been evaluated, softmax turns the three raw totals into probabilities, subtracting the largest score $m$ first to keep the exponentials numerically safe.
+
+$$p_c = \frac{\exp(s_c - m)}{\sum_{j=0}^{2} \exp(s_j - m)}, \qquad m = \max_{0 \le j \le 2} s_j$$
+
+| Class | Raw score | Probability |
+| :--- | ---: | ---: |
+| Down | $-2.99689$ | 4.08% |
+| Flat | $-0.31322$ | 59.75% |
+| Up | $-0.81507$ | 36.17% |
+
+On this [real row](../contract/golden_predictions.csv), `Flat` has the highest individual probability, yet C++ returns `Up` because 36.17% clears the conviction threshold $\tau = 0.31$ and sits well above `Down`'s 4.08%.
+
+## Getting Python and C++ to agree
+
+To verify parity, we started with 5,000 snapshots from a single continuous segment. First, we checked that C++ began predicting on the exact same row as Python; emitting a prediction even one row early can look plausible at a glance while silently using the wrong history. Across all 4,700 ready rows, every one of the 11 features, three raw scores, and three probabilities had to stay within $10^{-6}$ of Python's output, and every predicted class ID had to match exactly.
+
+We ran the [prediction comparison](../cpp/tests/test_feature_parity.cpp) in two stages: once using features precomputed by Python (which isolates the model parser and tree evaluator), and once using raw snapshots streamed through the C++ feature engine. If only the raw-snapshot run diverges, we know right away to look at the rolling history.
+
+### Why matching the formula was only the start
+
+Tiny rounding differences can pass the numerical checks and still send a row down a different branch. At a split threshold of 0.20, both 0.1999999 and 0.2000001 sit right next to the cutoff, yet they branch in opposite directions. The resulting difference in leaf scores can be far larger than the tiny rounding gap that caused it.
+
+To match how `pandas` accumulates the rolling OFI sum, we split each update into separate compensated steps for subtracting the outgoing value and adding the incoming one, and return the constant value times the window size whenever every slot in the window is identical. For rolling volatility, we used a compensated running variance that falls back to recalculating over the full window whenever floating-point cancellation threatens precision.
+
+### Checking beyond one clean segment
+
+We also [compared against Python](replay-benchmarks.md#counts-and-correctness) across 168,887 snapshots drawn from 23 files spanning the recording sessions. Across all 117,836 ready rows, the raw scores, probabilities, and predicted classes matched Python completely. On the full dataset replay, we also checked reset and prediction counts independently and verified that all replay modes produced identical outputs.
+
+## Watching the C++ engine replay the book
+
+The replay tool can run unpaced at full speed to measure throughput, or follow the recorded timestamps so you can watch the book evolve in the terminal. In watch mode, the display shows the top ten price levels, mid-price, spread, warm-up progress, live class probabilities, and the active class decision under the configured threshold.
+
+Each snapshot is scheduled against a steady-clock deadline so processing time never drifts into the next wait. By default, the player fast-forwards over multi-second pauses while still passing the original timestamps to the feature engine so gap resets trigger accurately. Even though the terminal display refreshes only periodically, the engine processes every single snapshot underneath.
+
+```bash
+cpp/build/lob_replay --input contract/golden_input_lob.csv \
+  --tau 0.31 --watch --speed 10
 ```
 
-### Test 3: Rolling Buffer & Population Standard Deviation Parity
-Verifies that `RollingSum` exactly replicates population standard deviation ($\text{ddof} = 0$) and eviction logic:
+![The final frame of the sample, captured at accelerated playback](plots/replay_watch_sample.png)
 
-```cpp
-TEST(RollingSum, PopulationStd) {
-  lob::RollingSum<4> rs;
-  for (double x : {2.0, 4.0, 4.0, 4.0}) rs.push(x);
-  // mean = 3.5, variance = (2.25 + 0.25*3)/4 = 0.75
-  EXPECT_NEAR(rs.std_pop(), std::sqrt(0.75), 1e-12);
-}
-```
+*Figure 5. The final frame of the sample, captured at accelerated playback.*
 
-### Test 4: End-to-End Golden Vector Parity
-All 5,000 golden vectors from `contract/golden_input_lob.csv` are streamed through the C++ pipeline. We assert:
+By the last frame, the engine had made 4,700 predictions from 5,000 input rows. The timing shown on screen reflects that final update.
 
-$$\max |f_{\text{cpp}}[i] - f_{\text{py}}[i]| < 10^{-6} \quad \forall i \in [0, 10]$$
+## Timing the engine on preloaded snapshots
 
-$$\max |P_{\text{cpp}}(c) - P_{\text{py}}(c)| < 10^{-6} \quad \forall c \in \{0, 1, 2\}$$
+To isolate pure compute speed from disk I/O, we preloaded the same 5,000 snapshots into memory and benchmarked three paths: feature updates alone, tree inference from precomputed features, and both stages together (including storing each result). In every run, the first 300 rows warmed up the buffers before timing began.
 
-Passing this test guarantees zero drift between Python training and C++ live execution.
+For each mode, we ran two untimed passes to warm up the code and data, then timed 20 whole passes for throughput. We also ran five passes timing each update individually, which gave us 23,500 latency samples per mode. The 99th percentile is the time that 99% of those samples met or beat.
 
----
+| Warm fixture, per ready update | Median | 95th percentile | 99th percentile |
+| :--- | ---: | ---: | ---: |
+| Features | 0.085 µs | 0.102 µs | 0.114 µs |
+| Inference | 9.989 µs | 26.139 µs | 32.598 µs |
+| **Features and inference** | **9.544 µs** | **24.757 µs** | **29.901 µs** |
 
-## 9. Benchmarking Methodology & Systems Performance
+We timed each mode separately in a normal laptop session without pinning the process to a core. Cache state, scheduling, and clock speed can change between runs, so we use the combined measurement for the whole engine. The timer itself took 23 ns at the median. That matters when you're measuring work this short.
 
-To measure true production performance, we benchmark the full C++ path from raw book update to prediction output using **Google Benchmark**.
+The [combined test](replay-benchmarks.md#current-warm-in-memory-engine-measurement) shows how long the engine takes when the snapshots are already in memory. Reading the CSV, writing predictions, and receiving data over a network are outside that timing. We timed the replay separately to see how fast the recording could go through the command-line tool.
 
-### Benchmarking Rigor
-1. **Core Pinning:** The benchmark thread is pinned to an isolated physical core using `pthread_setaffinity_np` to eliminate OS context-switch overhead.
-2. **Cache Warm-up:** 10,000 iterations run prior to measurement to warm CPU instruction and data caches.
-3. **Percentile Profiling:** In financial trading, average latency is insufficient; **tail latency (p99 and p99.9)** dictates whether an execution order will be front-run during high-volatility bursts.
+## Where the full replay spent its time
 
-### Latency Breakdown Across Components
+Running single-threaded on an Intel Core 5 210H, the CLI replay processed all 3,855,454 snapshots, emitting 3,399,590 predictions and spending 455,864 rows on segment warm-ups. We ran the benchmark both with CSV output enabled and with output turned off; both runs evaluated the full model, and disabling output simply avoided formatting predictions and writing them to disk.
 
-| Pipeline Component | p50 Latency | p99 Latency | p99.9 Latency | Memory Allocation |
-| :--- | :---: | :---: | :---: | :---: |
-| **Stateless Feature Calculation** (Features 0–5) | $42\text{ ns}$ | $68\text{ ns}$ | $112\text{ ns}$ | $0\text{ bytes}$ |
-| **Stateful Rolling Engine** (OFI, Returns, Volatility) | $65\text{ ns}$ | $104\text{ ns}$ | $165\text{ ns}$ | $0\text{ bytes}$ |
-| **Tree Evaluator** (Flattened, 200 Trees) | $210\text{ ns}$ | $345\text{ ns}$ | $520\text{ ns}$ | $0\text{ bytes}$ |
-| **Softmax & Conviction Thresholding** | $18\text{ ns}$ | $28\text{ ns}$ | $45\text{ ns}$ | $0\text{ bytes}$ |
-| **Total Tick-to-Prediction Pipeline** | **$335\text{ ns}$** | **$545\text{ ns}$** | **$842\text{ ns}$** | **$0\text{ bytes}$** |
+| Offline replay mode | Wall time | Snapshots per second |
+| :--- | ---: | ---: |
+| Without prediction CSV | 71.88 s | 53,635 |
+| With prediction CSV | 80.25 s | 48,043 |
 
-The entire pipeline executes end-to-end in **under 1 microsecond ($< 1\,\mu\text{s}$)** at p99.9, satisfying ultra-low latency trading requirements.
+We also ran the replay with output enabled and per-stage timers turned on. Out of the 79.74-second total, evaluating the 549 trees accounted for 57.04 seconds while updating the streaming features took just 0.42 seconds; parsing and validating the input, along with formatting and writing the output, made up most of the remainder.
 
-### Hardware Profiling (`perf stat`)
-Running Linux `perf stat` highlights the architectural impact of the flattened memory layout versus the naive pointer implementation:
+![Stage timings from a profiled run over the full recording](plots/replay_stage_timings.png)
 
-| Metric | Naive Pointer Evaluator | Flattened Branchless Evaluator | Performance Advantage |
-| :--- | :---: | :---: | :---: |
-| **L1 Data Cache Miss Rate** | $4.82\%$ | **$0.12\%$** | **$40\times\text{ reduction}$** |
-| **Branch Misprediction Rate** | $7.15\%$ | **$0.84\%$** | **$8.5\times\text{ reduction}$** |
-| **Instructions Per Cycle (IPC)** | $1.45$ | **$2.88$** | **$2\times\text{ throughput}$** |
+*Figure 6. Stage timings from a profiled run over the full recording.*
 
-By eliminating heap pointer traversal, the flattened evaluator keeps tree nodes inside L1 cache lines, achieving a near-zero cache miss rate and doubling instruction throughput.
+The [replay](replay-benchmarks.md) timing covers local work on recorded data, from reading and checking the CSV to calculating features, making predictions, and writing output when enabled. Model loading has its own timer. We left watch mode out of the throughput runs because it spends time waiting and drawing the terminal display.
 
-### Latency vs Model Complexity Tradeoff
-To understand how model capacity scales with latency budget, we evaluate models across varying tree counts:
-
-| Model Configuration | Tree Depth | Test Macro-F1 | Net PnL (Test Set) | p50 Latency | p99 Latency |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Compact (50 Trees)** | 4 | $0.5182$ | $\$11,420.10$ | **$95\text{ ns}$** | **$160\text{ ns}$** |
-| **Balanced (200 Trees)** | 5 | **$0.5403$** | **$\$14,893.99$** | **$335\text{ ns}$** | **$545\text{ ns}$** |
-| **Deep (500 Trees)** | 6 | $0.5418$ | $\$15,020.40$ | $820\text{ ns}$ | $1,280\text{ ns}$ |
-| **Heavy (1000 Trees)** | 7 | $0.5422$ | $\$14,910.15$ | $1,650\text{ ns}$ | $2,640\text{ ns}$ |
-
-* Increasing from 50 to 200 trees yields a substantial gain in Macro-F1 ($+0.0221$) and Net PnL ($+\$3,473$) while maintaining sub-microsecond p99 latency ($545\text{ ns}$).
-* Beyond 200 trees, returns exhibit diminishing marginal alpha, while latency increases linearly. The **200-tree model** represents the optimal Pareto frontier between predictive power and execution speed.
-
----
-
-## 10. Summary & Engineering Takeaways
-
-Building production high-frequency alpha pipelines requires bridging the gap between statistical quantitative modeling and low-latency systems development:
-
-1. **Microstructure Feature Quality Over Complexity:** High predictive alpha does not require massive neural networks. High-frequency signals are driven by clear microstructure mechanics—inventory-weighted micro-price, zoned touch imbalances, and dynamic order flow imbalance.
-2. **Preventing Multicollinearity:** Order book liquidity on Binance BTCUSDT is heavily concentrated at Level 1 ($>85\%$). Using mutually exclusive depth zones eliminates $0.98$ collinearity, producing orthogonal features that optimize decision tree depth.
-3. **Metric Alignment & Conviction Tuning:** Raw accuracy is useless on imbalanced LOB datasets. Evaluating with Macro-F1 and tuning an asymmetric conviction threshold ($\tau = 0.260$) unlocked $3.6\times$ higher net profit by empowering the model to trade high-conviction moves.
-4. **Zero-Heap, $O(1)$ C++ Architecture:** Fixed circular ring buffers (`RingBuffer<T, N>`, `RollingSum<N>`) eliminate heap allocations and compute rolling statistics in constant time.
-5. **Flattened Memory Layout:** Storing tree ensembles in contiguous arrays rather than pointer graphs drops L1 data cache misses by $40\times$ and branch mispredictions by $8.5\times$, achieving a p99 tick-to-prediction latency of **$545\text{ nanoseconds}$**.
-6. **Strict Parity Contracts:** Freezing mathematical specifications and enforcing automated GoogleTest parity checks ($< 10^{-6}$) eliminates model-implementation drift between research and production.
+Our favorite part of the project is that we can follow one row from the order book to a prediction and see exactly how the engine got there. The saved Python outputs let us check each step, and the replay shows where the engine spends its time.

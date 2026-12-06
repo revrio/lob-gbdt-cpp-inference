@@ -3,10 +3,10 @@
 Predicting short-horizon (`t + 50` updates, approximately 5s) mid-price direction on `BTCUSDT` using Limit Order Book snapshots and LightGBM. A terminal C++ engine replays recorded snapshots against a frozen Python reference bundle.
 
 ## Repository Structure
-- `python/` — Async WebSocket LOB recorder, feature engineering, LightGBM training, and golden vector exporter.
-- `contract/` — Frozen feature specification (`feature_spec.md`), exported LightGBM `model.txt`, and golden test vectors.
-- `cpp/` — Implemented: all eleven streaming features, validated LightGBM loading, tree/ensemble evaluation, probabilities, decision rules, and Python/C++ feature and prediction parity. Also implemented: streaming CSV replay, paced terminal playback, a checksummed Parquet-to-CSV exporter, CLI integration tests, and in-memory baseline benchmarks. Remaining: live ingestion, dashboard integration, and measured optimization.
-- `docs/` — Project workflow, benchmark plots, and write-up.
+- `python/`: Async WebSocket LOB recorder, feature engineering, LightGBM training, and golden vector exporter.
+- `contract/`: Frozen feature specification (`feature_spec.md`), exported LightGBM `model.txt`, and golden test vectors.
+- `cpp/`: Implemented: all eleven streaming features, validated LightGBM loading, tree/ensemble evaluation, probabilities, decision rules, and Python/C++ feature and prediction parity. Also implemented: streaming CSV replay, paced terminal playback, a checksummed Parquet-to-CSV exporter, CLI integration tests, and in-memory baseline benchmarks. Remaining: live ingestion, dashboard integration, and measured optimization.
+- `docs/`: Project workflow, benchmark plots, and write-up.
 
 ## Setup (Python Data & Modeling)
 ```bash
@@ -162,7 +162,7 @@ printing and initial warm-up. See [benchmark methodology and recorded results](d
 These are warm in-memory results. Full-file replay is measured separately;
 live/network measurements remain a later milestone.
 
-## Terminal replay (iteration one)
+## Terminal replay
 
 Build and test from the repository root (Python 3 is also required for CLI tests):
 
@@ -181,10 +181,10 @@ cpp/build/lob_replay --input contract/golden_input_lob.csv --tau 0.31 \
 
 This produces 4,700 predictions from 5,000 snapshots, after the first 300 warm-up
 updates. Output includes input row ID, timestamp, update ID, three raw scores,
-three probabilities, and class ID. The JSON summary goes to stdout and optionally
-`--summary`. Existing output paths are refused; choose new paths for another run.
-The model defaults to `contract/model.txt`; `--model` overrides it. Supply the
-threshold from `contract/metadata.json` explicitly.
+three probabilities, and class ID. The JSON summary prints to stdout and can
+also be written to `--summary`. Existing output paths are refused; choose new
+paths for another run. The model defaults to `contract/model.txt`; `--model`
+overrides it. Supply the threshold from `contract/metadata.json` explicitly.
 
 Export the complete locked dataset when its Parquet files are available locally:
 
@@ -233,9 +233,9 @@ The CTest `ReplayCLI` entry checks the actual executable, including Python golde
 probabilities/classes, gap boundaries, failure cleanup, playback parity and
 interrupts. The CI C++ job runs it without access to raw recordings.
 
-The engine now also matches the reference's compensated rolling OFI sums. A wider
-multi-session check exposed threshold crossings from rounding in the earlier
-`sum += new - old` implementation. Separate compensated additions/removals and
+The engine matches the reference's compensated rolling OFI sums. A wider
+multi-session check exposed threshold crossings caused by rounding in the earlier
+`sum += new - old` implementation; separate compensated additions/removals and
 constant-window handling eliminate those differences on the checked sample.
 The frozen Python model and prediction fixtures did not change.
 
